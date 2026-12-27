@@ -103,6 +103,8 @@ pub fn Client(comptime handlers: []const Handler) type {
         ready_called: bool = false,
         dc_list: ?[]Connector.DC = null,
         sub_conns: std.AutoHashMapUnmanaged(u8, *Connector) = .empty,
+        // Serialize cold connection and authorization per DC, never file reads.
+        sub_connect: [Storage.max_dc_id + 1]Io.Mutex = @splat(.init),
         sub_conns_mu: std.Io.Mutex = std.Io.Mutex.init,
         cdn_dcs: std.AutoHashMapUnmanaged(i32, std.Io.net.IpAddress) = .empty,
         cdn_conns: std.AutoHashMapUnmanaged(i32, CdnConn) = .empty,
@@ -219,6 +221,7 @@ pub fn Client(comptime handlers: []const Handler) type {
                 .mb_mutex = &self.mb_mutex,
                 .callFn = callImpl,
                 .callFileFn = callFileImpl,
+                .callFileOnDcFn = callFileOnDcImpl,
                 .callCdnFn = callCdnImpl,
                 .loginQrFn = loginQrImpl,
                 .file_workers = self.opts.file_workers,
@@ -243,19 +246,35 @@ pub fn Client(comptime handlers: []const Handler) type {
         /// Like `callImpl` but for file RPCs: FILE_MIGRATE routes to a sub-connection
         /// on the file DC instead of tearing down the primary.
         fn callFileImpl(ptr: *anyopaque, io2: Io, bytes: []const u8) anyerror![]u8 {
+            return callFileOnDcImpl(ptr, io2, 0, bytes);
+        }
+
+        fn callFileOnDcImpl(ptr: *anyopaque, io2: Io, hint: u8, bytes: []const u8) anyerror![]u8 {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            var dc = hint;
+            var redirects: u8 = 0;
             var attempt: u32 = 0;
-            while (true) : (attempt += 1) {
-                const raw = try self.callRaw(io2, bytes);
+            while (true) {
+                self.primary_mu.lockUncancelable(io2);
+                const home = dc == 0 or (self.primary != null and self.primary.?.dc_id == dc);
+                self.primary_mu.unlock(io2);
+                const raw = if (home) try self.callRaw(io2, bytes) else self.callRawOnDc(io2, dc, bytes) catch |err| {
+                    if (err == error.DcNotFound and redirects == 0) {
+                        dc = 0;
+                        continue;
+                    }
+                    return err;
+                };
                 if (!isRpcError(raw)) return raw;
-                if (RpcError.parse(raw).migrateDc()) |dc_id| {
-                    std.log.debug("file: FILE_MIGRATE to DC {}", .{dc_id});
-                    self.allocator.free(raw);
-                    return self.callRawOnDc(io2, dc_id, bytes);
+                defer self.allocator.free(raw);
+                if (RpcError.parse(raw).migrateDc()) |target| {
+                    if (target == 0 or target == dc or redirects >= 2) return error.DcMigrate;
+                    redirects += 1;
+                    dc = target;
+                    continue;
                 }
-                const r = self.handleRpcError(io2, raw, attempt + 1 < self.opts.max_rpc_retries);
-                self.allocator.free(raw);
-                try r;
+                attempt += 1;
+                try self.handleRpcError(io2, raw, attempt < self.opts.max_rpc_retries);
             }
         }
 
@@ -362,6 +381,9 @@ pub fn Client(comptime handlers: []const Handler) type {
         }
 
         fn getOrCreateSubConn(self: *Self, io2: Io, dc_id: u8) !*Connector {
+            const gate = &self.sub_connect[if (dc_id <= Storage.max_dc_id) dc_id else 0];
+            try gate.lock(io2);
+            defer gate.unlock(io2);
             // Fast path: already exists.
             {
                 try self.sub_conns_mu.lock(io2);
@@ -387,24 +409,10 @@ pub fn Client(comptime handlers: []const Handler) type {
             }
             try self.transferAuth(io2, conn, dc_id);
 
-            // Insert under lock. Handle the race where another coroutine beat us here.
             try self.sub_conns_mu.lock(io2);
-            const gop = self.sub_conns.getOrPut(self.allocator, dc_id) catch |err| {
-                self.sub_conns_mu.unlock(io2);
-                return err;
-            };
-            if (gop.found_existing) {
-                // Another coroutine won the race; discard ours.
-                const existing = gop.value_ptr.*.retain();
-                self.sub_conns_mu.unlock(io2);
-                conn.close(io2);
-                conn.join(io2);
-                conn.deinit();
-                return existing;
-            }
-            gop.value_ptr.* = conn.retain();
-            self.sub_conns_mu.unlock(io2);
-            return conn;
+            defer self.sub_conns_mu.unlock(io2);
+            try self.sub_conns.put(self.allocator, dc_id, conn);
+            return conn.retain();
         }
 
         fn removeSubConn(self: *Self, io: Io, dc_id: u8, failed: *Connector) void {
@@ -1248,7 +1256,10 @@ test "canceling a file RPC keeps its DC available and eviction wakes remaining c
     try t.expect(c.sub_conns.get(1) == conn);
     c.flood_until_ms = 0;
 
-    var first = try io.concurrent(C.callRawOnDc, .{ c, io, 1, "test" });
+    // A known file DC must work even without a home connection.
+    const ctx = c.makeContext(io, .{});
+    try t.expect(ctx.callFileOnDcFn != null);
+    var first = try io.concurrent(C.callFileOnDcImpl, .{ ctx.client, io, 1, "test" });
     defer _ = first.cancel(io) catch {};
     t.allocator.free(try conn.mtp.write_queue.getOne(io));
     try t.expectError(error.Canceled, first.cancel(io));

@@ -19,6 +19,8 @@ mb_mutex: *std.Io.Mutex,
 callFn: *const fn (client: *anyopaque, io: Io, bytes: []const u8) anyerror![]u8,
 /// Like callFn but routes FILE_MIGRATE to a sub-connection automatically.
 callFileFn: *const fn (client: *anyopaque, io: Io, bytes: []const u8) anyerror![]u8,
+/// Optional direct route for already encoded file requests. Zero means home DC.
+callFileOnDcFn: ?*const fn (client: *anyopaque, io: Io, dc_id: u8, bytes: []const u8) anyerror![]u8 = null,
 /// Routes to a CDN DC sub-connection (no account auth required).
 callCdnFn: *const fn (client: *anyopaque, io: Io, dc_id: i32, bytes: []const u8) anyerror![]u8,
 loginQrFn: *const fn (client: *anyopaque, io: Io, on_token: *const fn (url: []const u8) anyerror!void) anyerror!void,
