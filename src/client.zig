@@ -67,6 +67,8 @@ pub const ClientOptions = struct {
     /// — FLOOD_WAIT waits the server-requested seconds — so this bounds the attempt
     /// count, not wall-clock time.
     max_rpc_retries: u32 = 5,
+    /// Longer waits still block new calls, but return FloodWait to the caller.
+    max_flood_sleep_ms: u64 = std.math.maxInt(u64),
     /// Called once after the connection is authenticated, before the update loop
     /// starts — for both bots and user sessions. Use for one-time setup such as
     /// registering the command menu (`bots.SetBotCommands`). Receives a `Context`,
@@ -93,6 +95,8 @@ pub fn Client(comptime handlers: []const Handler) type {
         primary: ?*Connector = null,
         primary_mu: Io.Mutex = .init,
         closed: std.atomic.Value(bool) = .init(false),
+        flood_mu: Io.Mutex = .init,
+        flood_until_ms: i64 = 0,
         dc_resolved: bool = false,
         bot_id: ?i64 = null,
         user_authorized: bool = false,
@@ -310,7 +314,44 @@ pub fn Client(comptime handlers: []const Handler) type {
             return conn;
         }
 
+        pub fn floodRemainingMs(self: *Self, io: Io) u64 {
+            self.flood_mu.lockUncancelable(io);
+            defer self.flood_mu.unlock(io);
+            return @intCast(@max(0, self.flood_until_ms - Io.Timestamp.now(io, .awake).toMilliseconds()));
+        }
+
+        // One gate covers primary, migrated file, CDN and authorization calls.
+        // Concurrent waits can extend the deadline but never shorten it.
         fn callViaConnector(self: *Self, io2: Io, c: *Connector, bytes: []const u8) ![]u8 {
+            var attempt: u32 = 0;
+            while (true) : (attempt += 1) {
+                while (true) {
+                    const delay = self.floodRemainingMs(io2);
+                    if (delay == 0) break;
+                    if (delay > self.opts.max_flood_sleep_ms) return error.FloodWait;
+                    try Io.sleep(io2, .fromMilliseconds(@intCast(delay)), .awake);
+                }
+                const raw = try self.sendOnce(io2, c, bytes);
+                if (!isRpcError(raw)) return raw;
+                const e = RpcError.parse(raw);
+                if (e.is("FILE_REFERENCE_EXPIRED") or e.is("FILE_REFERENCE_INVALID") or e.is("FILEREF_UPGRADE_NEEDED") or
+                    (std.mem.startsWith(u8, e.name(), "FILE_REFERENCE_") and std.mem.endsWith(u8, e.name(), "_EXPIRED")))
+                {
+                    self.allocator.free(raw);
+                    return error.FileReferenceExpired;
+                }
+                if (!e.isFloodWait()) return raw;
+                self.allocator.free(raw);
+                const delay = e.autoRetryDelayMs().?;
+                self.flood_mu.lockUncancelable(io2);
+                self.flood_until_ms = @max(self.flood_until_ms, Io.Timestamp.now(io2, .awake).toMilliseconds() + @as(i64, @intCast(delay)));
+                self.flood_mu.unlock(io2);
+                e.log();
+                if (attempt + 1 >= self.opts.max_rpc_retries) return error.FloodWait;
+            }
+        }
+
+        fn sendOnce(self: *Self, io2: Io, c: *Connector, bytes: []const u8) ![]u8 {
             if (!c.isInitialized()) {
                 c.setInitialized();
                 const wrapped = try wrapInit(self.allocator, self.opts.api_id, bytes);
@@ -911,7 +952,7 @@ pub fn Client(comptime handlers: []const Handler) type {
             }
             if (e.autoRetryDelayMs()) |ms| {
                 if (!can_retry) return error.RpcError;
-                if (ms > 0) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@intCast(ms)), .awake) catch |err| std.log.debug("sleep: {}", .{err});
+                if (ms > 0) try Io.sleep(io, .fromMilliseconds(@intCast(ms)), .awake);
                 return; // retry
             }
             // SESSION_PASSWORD_NEEDED is a 401 but means "needs 2FA", not a dead
@@ -1200,6 +1241,12 @@ test "canceling a file RPC keeps its DC available and eviction wakes remaining c
         return err;
     };
     conn.setInitialized();
+
+    c.opts.max_flood_sleep_ms = 0;
+    c.flood_until_ms = Io.Timestamp.now(io, .awake).toMilliseconds() + 60_000;
+    try t.expectError(error.FloodWait, c.callRawOnDc(io, 1, "test"));
+    try t.expect(c.sub_conns.get(1) == conn);
+    c.flood_until_ms = 0;
 
     var first = try io.concurrent(C.callRawOnDc, .{ c, io, 1, "test" });
     defer _ = first.cancel(io) catch {};

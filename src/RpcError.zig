@@ -58,7 +58,7 @@ pub fn is(self: *const RpcError, literal: []const u8) bool {
 
 /// 420: too many requests; `value` is the number of seconds to wait.
 pub fn isFloodWait(self: *const RpcError) bool {
-    return self.code == 420;
+    return self.code == 420 or self.is("SLOWMODE_WAIT") or self.is("FLOOD_PREMIUM_WAIT") or self.is("FLOOD_WAIT");
 }
 /// The supplied login code was wrong; re-prompt without tearing down the session.
 pub fn isPhoneCodeInvalid(self: *const RpcError) bool {
@@ -93,7 +93,7 @@ pub fn migrateDc(self: *const RpcError) ?u8 {
 /// server-requested seconds; transient server faults (500 internal, -503 timeout)
 /// get a short fixed backoff.
 pub fn autoRetryDelayMs(self: *const RpcError) ?u64 {
-    if (self.code == 420) return @as(u64, @intCast(@max(self.value orelse 0, 0))) * std.time.ms_per_s;
+    if (self.isFloodWait()) return @as(u64, @intCast(@max(self.value orelse 1, 1))) * std.time.ms_per_s;
     if (self.code == 500 or self.code == -503) return 1000;
     return null;
 }
@@ -185,4 +185,14 @@ test "parse tolerates short and empty messages" {
     // Truncated buffer must not panic.
     const short = RpcError.parse(&[_]u8{ 1, 2, 3 });
     try std.testing.expectEqual(@as(i32, 0), short.code);
+}
+
+test "slow mode and missing flood seconds do not spin" {
+    var buf: [128]u8 = undefined;
+    for ([_][]const u8{ "SLOWMODE_WAIT_3", "FLOOD_PREMIUM_WAIT_3" }) |msg| {
+        const e = RpcError.parse(encodeForTest(&buf, 400, msg));
+        try std.testing.expectEqual(3000, e.autoRetryDelayMs().?);
+    }
+    const e = RpcError.parse(encodeForTest(&buf, 420, "FLOOD_WAIT"));
+    try std.testing.expectEqual(1000, e.autoRetryDelayMs().?);
 }
