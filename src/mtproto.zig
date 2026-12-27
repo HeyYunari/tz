@@ -10,18 +10,13 @@ const cidMsgContainer: u32 = 0x73f1f8dc;
 const cidRpcResult: u32 = 0xf35c6d01;
 const cidGzipPacked: u32 = 0x3072cfa1;
 
+// Owned by call's stack. Only access this pointer under pending_mutex,
+// including when waking a caller that can concurrently be canceled.
 const PendingRequest = struct {
-    buf: [1][]u8,
-    queue: std.Io.Queue([]u8),
-    plaintext: []const u8 = &.{},
-
-    fn init() PendingRequest {
-        // SAFETY: buf is unread until queue pushes into it; queue and plaintext are set below.
-        var pr: PendingRequest = undefined;
-        pr.queue = std.Io.Queue([]u8).init(&pr.buf);
-        pr.plaintext = &.{};
-        return pr;
-    }
+    id: i64,
+    plaintext: []const u8,
+    done: Io.Event = .unset,
+    result: ?[]u8 = null,
 };
 
 const LoopResult = union(enum) {
@@ -84,7 +79,11 @@ pub fn MtProto(comptime Handler: type) type {
             return self;
         }
 
-        pub fn deinit(self: *Self) void {
+        pub fn deinit(self: *Self, io: Io) void {
+            // A canceled writer may leave owned frames in the closed queue.
+            while (self.write_queue.getOneUncancelable(io)) |frame| {
+                self.allocator.free(frame);
+            } else |_| {}
             self.salts.deinit(self.allocator);
             self.pending_acks.deinit(self.allocator);
             self.pending.deinit();
@@ -95,6 +94,7 @@ pub fn MtProto(comptime Handler: type) type {
         /// Start readLoop, writeLoop, pingLoop concurrently. Call join() to wait.
         pub fn run(self: *Self, io: Io) !void {
             self.select = std.Io.Select(LoopResult).init(io, &self.select_buf);
+            errdefer self.stop(io);
             try self.select.?.concurrent(.read, readLoop, .{ self, io });
             try self.select.?.concurrent(.write, writeLoop, .{ self, io });
             try self.select.?.concurrent(.ping, pingLoop, .{ self, io });
@@ -104,6 +104,14 @@ pub fn MtProto(comptime Handler: type) type {
         pub fn close(self: *Self, io: Io) void {
             self.write_queue.close(io);
             self.pong_event.set(io);
+        }
+
+        /// Unlike join, this also works when run failed to launch a loop.
+        pub fn stop(self: *Self, io: Io) void {
+            self.close(io);
+            if (self.select) |*s| s.cancelDiscard();
+            self.select = null;
+            self.drainPending(io);
         }
 
         /// Block until all loops exit. Safe to call multiple times.
@@ -124,40 +132,40 @@ pub fn MtProto(comptime Handler: type) type {
 
         /// Send a serialized TL request, return the raw response bytes (caller frees).
         pub fn call(self: *Self, io: Io, request: []const u8) ![]u8 {
-            var pr = PendingRequest.init();
-            pr.plaintext = try gzipWrap(request, self.allocator);
-            errdefer self.allocator.free(pr.plaintext);
-
-            const enc = try self.encryptLocked(pr.plaintext, io, true);
+            const plaintext = try gzipWrap(request, self.allocator);
+            defer self.allocator.free(plaintext);
+            const enc = try self.encryptLocked(plaintext, io, true);
             var enc_sent = false;
             defer if (!enc_sent) self.allocator.free(enc.data);
 
+            var pr = PendingRequest{ .id = enc.msg_id, .plaintext = plaintext };
             {
                 self.pending_mutex.lockUncancelable(io);
                 defer self.pending_mutex.unlock(io);
-                try self.pending.put(enc.msg_id, &pr);
+                try self.pending.putNoClobber(pr.id, &pr);
+            }
+            // Wait for any in-progress delivery before unwinding the stack.
+            // A retry may have changed the id since the original send.
+            defer {
+                self.pending_mutex.lockUncancelable(io);
+                defer self.pending_mutex.unlock(io);
+                if (!pr.done.isSet()) _ = self.pending.remove(pr.id);
+                if (pr.result) |unclaimed| self.allocator.free(unclaimed);
             }
 
-            self.write_queue.putOne(io, enc.data) catch |err| {
-                self.pending_mutex.lockUncancelable(io);
-                _ = self.pending.remove(enc.msg_id);
-                self.pending_mutex.unlock(io);
-                return err;
-            };
+            try self.write_queue.putOne(io, enc.data);
             enc_sent = true;
-
-            const result = pr.queue.getOne(io) catch |err| {
-                self.pending_mutex.lockUncancelable(io);
-                _ = self.pending.remove(enc.msg_id);
-                self.pending_mutex.unlock(io);
-                return err;
-            };
-            self.allocator.free(pr.plaintext);
+            try pr.done.wait(io);
+            const result = pr.result orelse return error.Closed;
+            pr.result = null;
             return result;
         }
 
         fn readLoop(self: *Self, io: Io) !void {
-            defer self.drainPending(io);
+            defer {
+                self.close(io);
+                self.drainPending(io);
+            }
             while (true) {
                 const frame = self.transport.readFrame(io, self.allocator) catch |err| {
                     std.log.debug("readLoop: readFrame failed: {}", .{err});
@@ -215,7 +223,7 @@ pub fn MtProto(comptime Handler: type) type {
                         return self.drainPending(io);
                     };
                     self.session.server_salt = m.new_server_salt;
-                    std.log.debug("bad_server_salt, updated salt, retrying {} pending", .{self.pending.count()});
+                    std.log.debug("bad_server_salt, retrying pending requests", .{});
                     self.pong_event.set(io);
                     self.retryPending(io);
                 },
@@ -306,67 +314,62 @@ pub fn MtProto(comptime Handler: type) type {
         fn deliverRpcResult(self: *Self, io: Io, payload: []const u8) !void {
             if (payload.len < 12) return;
             const req_msg_id = std.mem.readInt(i64, payload[4..12], .little);
-            const pr = blk: {
-                self.pending_mutex.lockUncancelable(io);
-                defer self.pending_mutex.unlock(io);
-                const e = self.pending.fetchRemove(req_msg_id) orelse {
-                    std.log.debug("deliverRpcResult: no pending for msg_id={x}", .{req_msg_id});
-                    return;
-                };
-                break :blk e.value;
-            };
-            const result = try self.allocator.dupe(u8, payload[12..]);
-            errdefer self.allocator.free(result);
-            try pr.queue.putOne(io, result);
+            self.pending_mutex.lockUncancelable(io);
+            defer self.pending_mutex.unlock(io);
+            const entry = self.pending.fetchRemove(req_msg_id) orelse return; // canceled
+            const pr = entry.value;
+            defer pr.done.set(io);
+            pr.result = try self.allocator.dupe(u8, payload[12..]);
         }
 
         fn retryPending(self: *Self, io: Io) void {
-            var snap: std.ArrayListUnmanaged(*PendingRequest) = .empty;
-            {
+            // Snapshot ids, never stack pointers. Calls may be canceled
+            // while the outbound queue is waiting for space.
+            const ids = blk: {
                 self.pending_mutex.lockUncancelable(io);
-                var it = self.pending.valueIterator();
-                while (it.next()) |pr| snap.append(self.allocator, pr.*) catch |err|
-                    std.log.warn("retryPending: drop pending request: {}", .{err});
-                self.pending.clearRetainingCapacity();
-                self.pending_mutex.unlock(io);
-            }
-            defer snap.deinit(self.allocator);
-
-            for (snap.items) |pr| {
-                const enc = self.encryptLocked(pr.plaintext, io, true) catch {
-                    pr.queue.close(io);
-                    continue;
+                defer self.pending_mutex.unlock(io);
+                const ids = self.allocator.alloc(i64, self.pending.count()) catch {
+                    self.drainLocked(io);
+                    return;
                 };
-                {
+                var it = self.pending.keyIterator();
+                for (ids) |*id| id.* = it.next().?.*;
+                break :blk ids;
+            };
+            defer self.allocator.free(ids);
+            for (ids) |id| {
+                const enc = blk: {
                     self.pending_mutex.lockUncancelable(io);
-                    self.pending.put(enc.msg_id, pr) catch {
-                        self.pending_mutex.unlock(io);
-                        self.allocator.free(enc.data);
-                        pr.queue.close(io);
+                    defer self.pending_mutex.unlock(io);
+                    const entry = self.pending.fetchRemove(id) orelse continue;
+                    const pr = entry.value;
+                    const enc = self.encryptLocked(pr.plaintext, io, true) catch {
+                        pr.done.set(io);
                         continue;
                     };
-                    self.pending_mutex.unlock(io);
-                }
+                    pr.id = enc.msg_id;
+                    self.pending.putAssumeCapacityNoClobber(pr.id, pr);
+                    break :blk enc;
+                };
                 self.write_queue.putOne(io, enc.data) catch {
-                    self.pending_mutex.lockUncancelable(io);
-                    _ = self.pending.remove(enc.msg_id);
-                    self.pending_mutex.unlock(io);
                     self.allocator.free(enc.data);
-                    pr.queue.close(io);
+                    self.pending_mutex.lockUncancelable(io);
+                    defer self.pending_mutex.unlock(io);
+                    if (self.pending.fetchRemove(enc.msg_id)) |entry| entry.value.done.set(io);
                 };
             }
         }
 
         fn drainPending(self: *Self, io: Io) void {
-            var snap: std.ArrayListUnmanaged(*PendingRequest) = .empty;
-            defer snap.deinit(self.allocator);
             self.pending_mutex.lockUncancelable(io);
+            defer self.pending_mutex.unlock(io);
+            self.drainLocked(io);
+        }
+
+        fn drainLocked(self: *Self, io: Io) void {
             var it = self.pending.valueIterator();
-            while (it.next()) |pr| snap.append(self.allocator, pr.*) catch |err|
-                std.log.debug("drainPending: drop pending request: {}", .{err});
+            while (it.next()) |pr| pr.*.done.set(io);
             self.pending.clearRetainingCapacity();
-            self.pending_mutex.unlock(io);
-            for (snap.items) |pr| pr.queue.close(io);
         }
 
         fn writeLoop(self: *Self, io: Io) !void {
@@ -496,4 +499,41 @@ fn gzipWrap(data: []const u8, allocator: Allocator) ![]u8 {
     try w.writer.writeInt(u32, cidGzipPacked, .little);
     try codec.serialize.bytes(&w.writer, compressed);
     return try w.toOwnedSlice();
+}
+
+test "cancellation after retry unregisters the current id and ignores late results" {
+    const t = std.testing;
+    const io = t.io;
+    const Mtp = MtProto(u8);
+    var handler: u8 = 0;
+    const session = Session.init(@splat(0), 1, 1, io);
+    // Use the outbound queue directly. No network loops run in this test.
+    const mtp = try Mtp.init(t.allocator, undefined, session, &handler);
+    defer mtp.deinit(io);
+    defer mtp.stop(io);
+
+    for (0..16) |i| {
+        var task = try io.concurrent(Mtp.call, .{ mtp, io, "test" });
+        defer if (task.cancel(io)) |data| t.allocator.free(data) else |_| {};
+        t.allocator.free(try mtp.write_queue.getOne(io));
+        var keys = mtp.pending.keyIterator();
+        const original = keys.next().?.*;
+        mtp.retryPending(io);
+        t.allocator.free(try mtp.write_queue.getOne(io));
+        keys = mtp.pending.keyIterator();
+        const current = keys.next().?.*;
+        try t.expect(original != current);
+        var reply: [16]u8 = @splat(0);
+        std.mem.writeInt(i64, reply[4..12], current, .little);
+        if (i % 2 == 0) {
+            try t.expectError(error.Canceled, task.cancel(io));
+            try t.expectEqual(0, mtp.pending.count());
+            try mtp.deliverRpcResult(io, &reply);
+        } else {
+            try mtp.deliverRpcResult(io, &reply);
+            const bytes = try task.await(io);
+            try t.expectEqualSlices(u8, reply[12..], bytes);
+        }
+        try t.expectEqual(0, mtp.pending.count());
+    }
 }

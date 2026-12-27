@@ -195,6 +195,9 @@ pub const File = struct {
     fn save(ptr: *anyopaque, io: Io, gpa: std.mem.Allocator, data: SessionData) anyerror!void {
         const self: *File = @ptrCast(@alignCast(ptr));
         if (data.dc_id < 1 or data.dc_id > max_dc_id) return error.InvalidDcId;
+        // The session and update state share a single rewritten file.
+        const previous = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(previous);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         var parsed = try readAll(io, gpa, self.path);
@@ -213,6 +216,9 @@ pub const File = struct {
     }
     fn saveUpdateState(ptr: *anyopaque, io: Io, gpa: std.mem.Allocator, bytes: []const u8) anyerror!void {
         const self: *File = @ptrCast(@alignCast(ptr));
+        // The session and update state share a single rewritten file.
+        const previous = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(previous);
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         var parsed = try readAll(io, gpa, self.path);
@@ -308,4 +314,32 @@ test "Memory: update state roundtrip" {
     const got = (try s.loadUpdateState(io, gpa)).?;
     defer gpa.free(got);
     try std.testing.expectEqualSlices(u8, &blob, got);
+}
+
+test "canceled bot persists state and session without masking cancellation" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    var file = Storage.File.init(try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/test.session", .{tmp.sub_path}));
+    const store = file.storage();
+    const Task = struct {
+        fn run(s: Storage) !void {
+            var event: Io.Event = .unset;
+            event.wait(t.io) catch t.io.recancel();
+            try s.saveUpdateState(t.io, t.allocator, "state");
+            var data = std.mem.zeroes(Storage.SessionData);
+            data.dc_id = 5;
+            data.auth_key_id = 123;
+            try s.save(t.io, t.allocator, data);
+            try t.expectError(error.Canceled, t.io.checkCancel());
+        }
+    };
+    var task = try t.io.concurrent(Task.run, .{store});
+    try task.cancel(t.io);
+    const session = (try store.load(t.io, t.allocator, 5)) orelse return error.MissingSession;
+    try t.expectEqual(123, session.auth_key_id);
+    const state = (try store.loadUpdateState(t.io, t.allocator)) orelse return error.MissingState;
+    defer t.allocator.free(state);
+    try t.expectEqualStrings("state", state);
 }

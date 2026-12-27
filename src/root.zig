@@ -29,6 +29,9 @@ pub const crypto = @import("crypto.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = Connector;
+    _ = Storage;
+    _ = client;
     _ = @import("crypto/sha.zig");
     _ = @import("crypto/rsa.zig");
     _ = @import("crypto/dh.zig");

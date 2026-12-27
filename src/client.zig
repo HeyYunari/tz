@@ -91,7 +91,8 @@ pub fn Client(comptime handlers: []const Handler) type {
         allocator: Allocator,
         opts: ClientOptions,
         primary: ?*Connector = null,
-        closed: bool = false,
+        primary_mu: Io.Mutex = .init,
+        closed: std.atomic.Value(bool) = .init(false),
         dc_resolved: bool = false,
         bot_id: ?i64 = null,
         user_authorized: bool = false,
@@ -148,12 +149,12 @@ pub fn Client(comptime handlers: []const Handler) type {
         pub fn run(self: *Self, io: Io) !void {
             try initRandomCounter(io);
             var backoff_ms: u64 = 100;
-            while (!self.closed) {
+            while (!self.closed.load(.acquire)) {
                 self.runOnce(io) catch |err| {
-                    if (self.closed) return;
+                    if (self.closed.load(.acquire)) return;
                     if (err == error.SessionInvalid) {
                         std.log.warn("session invalid, clearing stored session", .{});
-                        const dc_id = if (self.primary) |p| p.dc_id else 0;
+                        const dc_id = self.opts.dc.id;
                         var blank = std.mem.zeroes(Storage.SessionData);
                         blank.dc_id = dc_id;
                         self.opts.storage.save(io, self.allocator, blank) catch |e|
@@ -174,7 +175,9 @@ pub fn Client(comptime handlers: []const Handler) type {
         }
 
         pub fn close(self: *Self, io: Io) void {
-            self.closed = true;
+            self.closed.store(true, .release);
+            self.primary_mu.lockUncancelable(io);
+            defer self.primary_mu.unlock(io);
             if (self.primary) |c| c.close(io);
         }
 
@@ -295,13 +298,12 @@ pub fn Client(comptime handlers: []const Handler) type {
                 return err;
             };
             if (gop.found_existing) {
+                const existing = gop.value_ptr.conn;
                 self.cdn_conns_mu.unlock(io2);
-                conn.close(io2);
-                conn.join(io2);
                 conn.deinit();
                 mem.deinit(self.allocator);
                 self.allocator.destroy(mem);
-                return gop.value_ptr.conn;
+                return existing;
             }
             gop.value_ptr.* = .{ .conn = conn, .mem = mem };
             self.cdn_conns_mu.unlock(io2);
@@ -323,7 +325,7 @@ pub fn Client(comptime handlers: []const Handler) type {
             {
                 try self.sub_conns_mu.lock(io2);
                 defer self.sub_conns_mu.unlock(io2);
-                if (self.sub_conns.get(dc_id)) |conn| return conn;
+                if (self.sub_conns.get(dc_id)) |conn| return conn.retain();
             }
 
             // Slow path: create outside the lock so blocking ops don't stall other coroutines.
@@ -352,35 +354,32 @@ pub fn Client(comptime handlers: []const Handler) type {
             };
             if (gop.found_existing) {
                 // Another coroutine won the race; discard ours.
-                const existing = gop.value_ptr.*;
+                const existing = gop.value_ptr.*.retain();
                 self.sub_conns_mu.unlock(io2);
                 conn.close(io2);
                 conn.join(io2);
                 conn.deinit();
                 return existing;
             }
-            gop.value_ptr.* = conn;
+            gop.value_ptr.* = conn.retain();
             self.sub_conns_mu.unlock(io2);
             return conn;
         }
 
-        fn removeSubConn(self: *Self, io2: Io, dc_id: u8) void {
-            self.sub_conns_mu.lock(io2) catch return;
-            const kv = self.sub_conns.fetchRemove(dc_id) orelse {
-                self.sub_conns_mu.unlock(io2);
-                return;
-            };
-            self.sub_conns_mu.unlock(io2);
-            // Join before deinit to avoid use-after-free in the running loops.
-            kv.value.close(io2);
-            kv.value.join(io2);
-            kv.value.deinit();
+        fn removeSubConn(self: *Self, io: Io, dc_id: u8, failed: *Connector) void {
+            self.sub_conns_mu.lockUncancelable(io);
+            // An older call can fail after a replacement has been installed.
+            const removed = self.sub_conns.get(dc_id) == failed and self.sub_conns.remove(dc_id);
+            self.sub_conns_mu.unlock(io);
+            if (removed) failed.deinit();
         }
 
         fn callRawOnDc(self: *Self, io2: Io, dc_id: u8, bytes: []const u8) ![]u8 {
             const conn = try self.getOrCreateSubConn(io2, dc_id);
+            defer conn.release();
             return self.callViaConnector(io2, conn, bytes) catch |err| {
-                self.removeSubConn(io2, dc_id);
+                // A canceled download must not disconnect other streams.
+                if (err == error.Closed) self.removeSubConn(io2, dc_id, conn);
                 return err;
             };
         }
@@ -430,20 +429,26 @@ pub fn Client(comptime handlers: []const Handler) type {
             });
             std.log.info("connected, auth key ready", .{});
             defer {
+                self.primary_mu.lockUncancelable(io);
+                self.primary = null;
+                self.primary_mu.unlock(io);
                 c.close(io);
                 c.join(io);
                 c.saveSession(io);
                 c.deinit();
-                self.primary = null;
-                var sub_it = self.sub_conns.valueIterator();
-                while (sub_it.next()) |sub| {
-                    sub.*.close(io);
-                    sub.*.join(io);
-                    sub.*.deinit();
-                }
-                self.sub_conns.clearRetainingCapacity();
+
+                self.sub_conns_mu.lockUncancelable(io);
+                var old = self.sub_conns;
+                self.sub_conns = .empty;
+                self.sub_conns_mu.unlock(io);
+                defer old.deinit(self.allocator);
+                var it = old.valueIterator();
+                while (it.next()) |sub| sub.*.deinit();
             }
+            self.primary_mu.lockUncancelable(io);
             self.primary = c;
+            self.primary_mu.unlock(io);
+            if (self.closed.load(.acquire)) return;
             // is_home is only set after a successful auth and is persisted, so a loaded
             // home-DC session means we're already authorized — skip auth_fn re-runs.
             if (c.is_home) self.user_authorized = true;
@@ -610,7 +615,7 @@ pub fn Client(comptime handlers: []const Handler) type {
                     .clock = .awake,
                 } }) catch |err| ulog.debug("syncLoop waitTimeout: {}", .{err});
                 self.sync_event.reset();
-                if (self.closed or self.sync_stop) return;
+                if (self.closed.load(.acquire) or self.sync_stop) return;
 
                 // Safety net: if the server has pushed nothing across a full idle
                 // window, force a common getDifference to recover a silently-stalled
@@ -822,7 +827,7 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             const mem = try self.allocator.create(Storage.Memory);
             mem.* = .{};
-            errdefer {
+            defer {
                 mem.deinit(self.allocator);
                 self.allocator.destroy(mem);
             }
@@ -834,12 +839,8 @@ pub fn Client(comptime handlers: []const Handler) type {
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
             });
-            errdefer conn.deinit();
+            defer conn.deinit();
             try conn.run(io, sub_conn_noop_handler);
-            errdefer {
-                conn.close(io);
-                conn.join(io);
-            }
 
             // importLoginToken on the target DC
             {
@@ -854,25 +855,12 @@ pub fn Client(comptime handlers: []const Handler) type {
             }
 
             // Export auth from target DC back to our primary DC so the primary is also authenticated.
-            const primary_dc_id = if (self.primary) |p| p.dc_id else {
-                conn.close(io);
-                conn.join(io);
-                conn.deinit();
-                mem.deinit(self.allocator);
-                self.allocator.destroy(mem);
-                return;
-            };
+            const primary_dc_id = if (self.primary) |p| p.dc_id else return;
             var export_buf: [32]u8 = undefined;
             var ew: std.Io.Writer = .fixed(&export_buf);
             try codec.encode(functions.auth.ExportAuthorization{ .dc_id = @intCast(primary_dc_id) }, &ew);
             const export_raw = try self.callViaConnector(io, conn, ew.buffered());
             defer self.allocator.free(export_raw);
-
-            conn.close(io);
-            conn.join(io);
-            conn.deinit();
-            mem.deinit(self.allocator);
-            self.allocator.destroy(mem);
 
             if (isRpcError(export_raw)) return error.AuthTransferFailed;
 
@@ -901,7 +889,14 @@ pub fn Client(comptime handlers: []const Handler) type {
         }
 
         fn callRaw(self: *Self, io: Io, bytes: []const u8) ![]u8 {
-            return self.callViaConnector(io, self.primary orelse return error.NotConnected, bytes);
+            const conn = blk: {
+                self.primary_mu.lockUncancelable(io);
+                defer self.primary_mu.unlock(io);
+                const primary = self.primary orelse return error.NotConnected;
+                break :blk primary.retain();
+            };
+            defer conn.release();
+            return self.callViaConnector(io, conn, bytes);
         }
 
         /// Classify an `rpc_error` for the internal sync/auth path. Returns void when
@@ -1177,4 +1172,45 @@ fn wrapInit(allocator: Allocator, api_id: i32, query_bytes: []const u8) ![]u8 {
     @memcpy(out[0..h.len], h);
     @memcpy(out[h.len..], query_bytes);
     return out;
+}
+
+test "canceling a file RPC keeps its DC available and eviction wakes remaining callers" {
+    const t = std.testing;
+    const io = t.io;
+    var listener = try Io.net.IpAddress.listen(&.{ .ip4 = .loopback(0) }, io, .{});
+    defer listener.deinit(io);
+    var memory = Storage.Memory{};
+    defer memory.deinit(t.allocator);
+    var saved = std.mem.zeroes(Storage.SessionData);
+    saved.dc_id = 1;
+    saved.auth_key_id = 1;
+    try memory.storage().save(io, t.allocator, saved);
+    const C = Client(&.{});
+    const c = try C.init(t.allocator, .{ .storage = memory.storage(), .api_id = 1, .api_hash = "test" });
+    defer c.deinit();
+    const conn = try Connector.connect(io, t.allocator, .{
+        .dc = .{ .id = 1, .addr = listener.socket.address, .test_server = true },
+        .transport = .abridged,
+        .storage = memory.storage(),
+        .api_id = 1,
+        .api_hash = "test",
+    });
+    c.sub_conns.put(t.allocator, 1, conn) catch |err| {
+        conn.deinit();
+        return err;
+    };
+    conn.setInitialized();
+
+    var first = try io.concurrent(C.callRawOnDc, .{ c, io, 1, "test" });
+    defer _ = first.cancel(io) catch {};
+    t.allocator.free(try conn.mtp.write_queue.getOne(io));
+    try t.expectError(error.Canceled, first.cancel(io));
+    try t.expect(c.sub_conns.get(1) == conn);
+
+    var second = try io.concurrent(C.callRawOnDc, .{ c, io, 1, "test" });
+    defer _ = second.cancel(io) catch {};
+    t.allocator.free(try conn.mtp.write_queue.getOne(io));
+    c.removeSubConn(io, 1, conn);
+    try t.expectError(error.Closed, second.await(io));
+    try t.expect(c.sub_conns.get(1) == null);
 }

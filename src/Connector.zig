@@ -76,6 +76,8 @@ pub const UpdateHandler = struct {
 
 // Fields
 allocator: Allocator,
+io: Io,
+refs: std.atomic.Value(usize) = .init(1),
 mtp: *MtpImpl,
 mtp_handler: MtpHandler,
 update_group: std.Io.Group = .init,
@@ -91,6 +93,7 @@ dc_id: u8,
 /// dispatches updates asynchronously, and exposes call() for RPC.
 pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
     const stream = try opts.dc.addr.connect(io, .{ .mode = .stream });
+    errdefer stream.close(io);
     var conn = Transport.init(stream, opts.transport);
 
     var loaded_is_home = false;
@@ -130,8 +133,10 @@ pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
     );
 
     const self = try allocator.create(Connector);
+    errdefer allocator.destroy(self);
     self.* = .{
         .allocator = allocator,
+        .io = io,
         // SAFETY: mtp is initialized by Connector.connect before any use
         .mtp = undefined,
         .mtp_handler = .{ .connector = self },
@@ -147,9 +152,26 @@ pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
     return self;
 }
 
-pub fn deinit(self: *Connector) void {
-    self.mtp.deinit();
+/// Pin under the client's connection lock before handing a connector to a caller.
+pub fn retain(self: *Connector) *Connector {
+    _ = self.refs.fetchAdd(1, .monotonic);
+    return self;
+}
+
+/// The last RPC may outlive eviction from the connection pool.
+pub fn release(self: *Connector) void {
+    if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+    self.mtp.deinit(self.io);
     self.allocator.destroy(self);
+}
+
+/// Stop any loops left running (including partially started ones), then
+/// release the owner's reference. Callers only hold temporary references.
+pub fn deinit(self: *Connector) void {
+    self.mtp.stop(self.io);
+    self.update_group.cancel(self.io);
+    self.mtp.transport.stream.close(self.io);
+    self.release();
 }
 
 /// Start the MtProto loops. Must be called before call().
@@ -198,4 +220,48 @@ pub fn setInitialized(self: *Connector) void {
 fn runUpdate(self: *Connector, io: Io, payload: []u8) !void {
     defer self.allocator.free(payload);
     self.update_handler.handle(io, payload);
+}
+
+fn expectEof(io: Io, peer: Io.net.Stream, done: *Io.Event) !void {
+    defer done.set(io);
+    var buf: [16]u8 = undefined;
+    var reader = peer.reader(io, &buf);
+    try std.testing.expectError(error.EndOfStream, reader.interface.takeByte());
+}
+
+test "Telegram connector releases sockets and queued frames on teardown and allocation failure" {
+    const io = std.testing.io;
+    var listener = try Io.net.IpAddress.listen(&.{ .ip4 = .loopback(0) }, io, .{});
+    defer listener.deinit(io);
+    var memory = Storage.Memory{};
+    defer memory.deinit(std.testing.allocator);
+    var saved = std.mem.zeroes(Storage.SessionData);
+    saved.dc_id = 1;
+    saved.auth_key_id = 1;
+    try memory.storage().save(io, std.testing.allocator, saved);
+    const options = Connector.Options{
+        .dc = .{ .id = 1, .addr = listener.socket.address, .test_server = true },
+        .transport = .abridged,
+        .storage = memory.storage(),
+        .api_id = 1,
+        .api_hash = "test",
+    };
+    for (0..6) |i| {
+        if (i < 2) {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+            try std.testing.expectError(error.OutOfMemory, Connector.connect(io, failing.allocator(), options));
+        } else {
+            const conn = try Connector.connect(io, std.testing.allocator, options);
+            defer conn.deinit();
+            const frame = try std.testing.allocator.dupe(u8, "pending");
+            try conn.mtp.write_queue.putOne(io, frame);
+        }
+        const peer = try listener.accept(io);
+        defer peer.close(io);
+        var done: Io.Event = .unset;
+        var check = try io.concurrent(expectEof, .{ io, peer, &done });
+        defer check.cancel(io) catch {};
+        try done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+        try check.await(io);
+    }
 }
