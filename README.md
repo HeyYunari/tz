@@ -4,7 +4,7 @@ telegram mtproto client in zig 0.16. zero dependency. wip.
 
 echo bot: ~700kb statically linked (`ReleaseSmall`).
 
-- tcp transport (abridged / intermediate / padded)
+- tcp transport (abridged / obfuscated abridged / intermediate / padded)
 - tl codegen from schema at build time
 - comptime handler dispatch — zero-overhead update routing
 - bot and user auth
@@ -13,6 +13,8 @@ echo bot: ~700kb statically linked (`ReleaseSmall`).
 - peer cache with username resolution
 
 ## usage
+
+Set `.obfuscated = true` in `ClientOptions` to enable Telegram transport obfuscation for direct connections, including file and CDN connections. The default is standard abridged MTProto.
 
 generated tl mirrors the schema's type/constructor split across two namespaces: `tz.types` holds the constructor structs (`UpdateNewMessage`, `Message`), `tz.unions` holds the boxed tagged unions you `switch` on (`Update`, `Message`). variant tags keep the TL constructor name (`.UpdateNewMessage`). `tz.functions` holds the tl methods. examples alias `const tg = tz.types; const f = tz.functions;`.
 

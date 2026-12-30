@@ -3,11 +3,12 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const Mode = enum { abridged, intermediate, padded };
+pub const Mode = enum { abridged, intermediate, padded, obfuscated };
 
 stream: Io.net.Stream,
 mode: Mode,
 init_sent: bool = false,
+obf: ?@import("Obfuscated.zig") = null,
 // Persistent read buffer + reader. The buffered reader may pull several frames
 // from the socket in one syscall; recreating it per-frame (with a stack buffer)
 // would discard the over-read bytes and desync framing. Lazily initialized on
@@ -27,6 +28,11 @@ pub fn sendInit(self: *Transport, io: Io) !void {
     var sw = self.stream.writer(io, &buf);
     const w = &sw.interface;
     switch (self.mode) {
+        .obfuscated => {
+            var header: [64]u8 = undefined;
+            self.obf = @import("Obfuscated.zig").init(io, &header);
+            try w.writeAll(&header);
+        },
         .abridged => try w.writeByte(0xef),
         .intermediate => try w.writeAll(&[4]u8{ 0xee, 0xee, 0xee, 0xee }),
         .padded => try w.writeAll(&[4]u8{ 0xdd, 0xdd, 0xdd, 0xdd }),
@@ -41,7 +47,7 @@ pub fn writeFrame(self: *Transport, io: Io, data: []const u8) !void {
     var sw = self.stream.writer(io, &buf);
     const w = &sw.interface;
     switch (self.mode) {
-        .abridged => {
+        .abridged, .obfuscated => {
             const words = data.len / 4;
             if (words < 127) {
                 try w.writeByte(@intCast(words));
@@ -58,7 +64,18 @@ pub fn writeFrame(self: *Transport, io: Io, data: []const u8) !void {
             try w.writeAll(&len_buf);
         },
     }
-    try w.writeAll(data);
+    if (self.obf) |*obf| {
+        obf.tx.apply(w.buffered());
+        var scratch: [4096]u8 = undefined;
+        var remaining = data;
+        while (remaining.len != 0) {
+            const chunk = scratch[0..@min(scratch.len, remaining.len)];
+            @memcpy(chunk, remaining[0..chunk.len]);
+            obf.tx.apply(chunk);
+            try w.writeAll(chunk);
+            remaining = remaining[chunk.len..];
+        }
+    } else try w.writeAll(data);
     try w.flush();
 }
 
@@ -66,11 +83,13 @@ pub fn readFrame(self: *Transport, io: Io, allocator: Allocator) ![]u8 {
     if (self.reader == null) self.reader = self.stream.reader(io, &self.read_buf);
     const r = &self.reader.?.interface;
     const frame_len: usize = switch (self.mode) {
-        .abridged => blk: {
-            const first = try r.takeByte();
+        .abridged, .obfuscated => blk: {
+            var first = try r.takeByte();
+            if (self.obf) |*obf| obf.rx.apply(std.mem.asBytes(&first));
             if (first == 0x7f) {
                 var lb: [3]u8 = undefined;
                 try r.readSliceAll(&lb);
+                if (self.obf) |*obf| obf.rx.apply(&lb);
                 break :blk (@as(usize, lb[0]) | (@as(usize, lb[1]) << 8) | (@as(usize, lb[2]) << 16)) * 4;
             }
             break :blk @as(usize, first) * 4;
@@ -84,5 +103,6 @@ pub fn readFrame(self: *Transport, io: Io, allocator: Allocator) ![]u8 {
     const payload = try allocator.alloc(u8, frame_len);
     errdefer allocator.free(payload);
     try r.readSliceAll(payload);
+    if (self.obf) |*obf| obf.rx.apply(payload);
     return payload;
 }

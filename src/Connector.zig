@@ -96,6 +96,8 @@ pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
     errdefer stream.close(io);
     var conn = Transport.init(stream, opts.transport);
 
+    // Initialize both directions before spawning the read and write loops.
+    if (opts.transport == .obfuscated) try conn.sendInit(io);
     var loaded_is_home = false;
     const auth_key_result = blk: {
         if (try opts.storage.load(io, allocator, opts.dc.id)) |saved| {

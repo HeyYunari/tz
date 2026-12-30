@@ -51,6 +51,7 @@ fn isRpcError(raw: []const u8) bool {
 }
 
 pub const ClientOptions = struct {
+    obfuscated: bool = false,
     dc: Connector.DC = Connector.default_dcs[1],
     bot_token: ?[]const u8 = null,
     /// Called once after the first successful connection, before the update loop.
@@ -303,7 +304,7 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             const conn = try Connector.connect(io2, self.allocator, .{
                 .dc = .{ .id = 0, .addr = addr, .test_server = self.opts.dc.test_server },
-                .transport = .abridged,
+                .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = mem.storage(),
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
@@ -395,7 +396,7 @@ pub fn Client(comptime handlers: []const Handler) type {
             const dc = self.findDc(dc_id) orelse return error.DcNotFound;
             const conn = try Connector.connect(io2, self.allocator, .{
                 .dc = dc,
-                .transport = .abridged,
+                .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = self.opts.storage,
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
@@ -471,7 +472,7 @@ pub fn Client(comptime handlers: []const Handler) type {
             std.log.info("connecting to DC {}", .{self.opts.dc.id});
             const c = try Connector.connect(io, self.allocator, .{
                 .dc = self.opts.dc,
-                .transport = .abridged,
+                .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = self.opts.storage,
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
@@ -883,7 +884,7 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             const conn = try Connector.connect(io, self.allocator, .{
                 .dc = dc,
-                .transport = .abridged,
+                .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = mem.storage(),
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
