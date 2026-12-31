@@ -54,7 +54,10 @@ const MtpHandler = struct {
 
 const MtpImpl = mtproto.MtProto(MtpHandler);
 
+const Route = @import("Route.zig");
 pub const Options = struct {
+    route: Route = .{},
+    targets: Route.Targets = .{},
     dc: DC,
     transport: Transport.Mode = .abridged,
     storage: Storage,
@@ -92,7 +95,9 @@ dc_id: u8,
 /// Manages a single MTProto connection: connects, authenticates the transport,
 /// dispatches updates asynchronously, and exposes call() for RPC.
 pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
-    const stream = try opts.dc.addr.connect(io, .{ .mode = .stream });
+    var targets = opts.targets;
+    targets.add(opts.dc.addr);
+    const stream = try opts.route.connect(io, targets);
     errdefer stream.close(io);
     var conn = Transport.init(stream, opts.transport);
 

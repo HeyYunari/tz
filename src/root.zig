@@ -15,6 +15,7 @@ pub const handler = client.handler;
 
 pub const Storage = @import("Storage.zig");
 
+pub const Route = @import("Route.zig");
 pub const DC = Connector.DC;
 pub const default_dcs = Connector.default_dcs;
 

@@ -50,7 +50,10 @@ fn isRpcError(raw: []const u8) bool {
     return raw.len >= 4 and std.mem.readInt(u32, raw[0..4], .little) == types.RpcError.cid;
 }
 
+const Route = @import("Route.zig");
+const Endpoint = struct { id: i32, addr: Io.net.IpAddress, cdn: bool, media: bool };
 pub const ClientOptions = struct {
+    route: Route = .{},
     obfuscated: bool = false,
     dc: Connector.DC = Connector.default_dcs[1],
     bot_token: ?[]const u8 = null,
@@ -102,12 +105,12 @@ pub fn Client(comptime handlers: []const Handler) type {
         bot_id: ?i64 = null,
         user_authorized: bool = false,
         ready_called: bool = false,
-        dc_list: ?[]Connector.DC = null,
+        dc_list: ?[]Endpoint = null,
+        dc_mu: Io.Mutex = .init,
         sub_conns: std.AutoHashMapUnmanaged(u8, *Connector) = .empty,
         // Serialize cold connection and authorization per DC, never file reads.
         sub_connect: [Storage.max_dc_id + 1]Io.Mutex = @splat(.init),
         sub_conns_mu: std.Io.Mutex = std.Io.Mutex.init,
-        cdn_dcs: std.AutoHashMapUnmanaged(i32, std.Io.net.IpAddress) = .empty,
         cdn_conns: std.AutoHashMapUnmanaged(i32, CdnConn) = .empty,
         cdn_conns_mu: std.Io.Mutex = .init,
         state: @import("State.zig") = .{},
@@ -147,7 +150,6 @@ pub fn Client(comptime handlers: []const Handler) type {
                 self.allocator.destroy(entry.mem);
             }
             self.cdn_conns.deinit(self.allocator);
-            self.cdn_dcs.deinit(self.allocator);
             self.state.deinit(self.allocator);
             self.allocator.destroy(self);
         }
@@ -292,11 +294,13 @@ pub fn Client(comptime handlers: []const Handler) type {
                 if (self.cdn_conns.get(dc_id)) |entry| return entry.conn;
             }
 
-            const addr = blk: {
-                if (self.cdn_dcs.get(dc_id)) |a| break :blk a;
+            var targets = self.targetsFor(io2, dc_id, true, true);
+            if (targets.len == 0) {
                 try self.fetchDcList(io2);
-                break :blk self.cdn_dcs.get(dc_id) orelse return error.CdnDcNotFound;
-            };
+                targets = self.targetsFor(io2, dc_id, true, true);
+                if (targets.len == 0) return error.CdnDcNotFound;
+            }
+            const addr = targets.items[0];
 
             const mem = try self.allocator.create(Storage.Memory);
             errdefer self.allocator.destroy(mem);
@@ -304,6 +308,8 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             const conn = try Connector.connect(io2, self.allocator, .{
                 .dc = .{ .id = 0, .addr = addr, .test_server = self.opts.dc.test_server },
+                .route = self.opts.route,
+                .targets = targets,
                 .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = mem.storage(),
                 .api_id = self.opts.api_id,
@@ -393,9 +399,11 @@ pub fn Client(comptime handlers: []const Handler) type {
             }
 
             // Slow path: create outside the lock so blocking ops don't stall other coroutines.
-            const dc = self.findDc(dc_id) orelse return error.DcNotFound;
+            const dc = self.findDc(io2, dc_id) orelse return error.DcNotFound;
             const conn = try Connector.connect(io2, self.allocator, .{
                 .dc = dc,
+                .route = self.opts.route,
+                .targets = self.candidates(io2, dc, true),
                 .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = self.opts.storage,
                 .api_id = self.opts.api_id,
@@ -472,6 +480,8 @@ pub fn Client(comptime handlers: []const Handler) type {
             std.log.info("connecting to DC {}", .{self.opts.dc.id});
             const c = try Connector.connect(io, self.allocator, .{
                 .dc = self.opts.dc,
+                .route = self.opts.route,
+                .targets = self.candidates(io, self.opts.dc, false),
                 .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = self.opts.storage,
                 .api_id = self.opts.api_id,
@@ -565,22 +575,51 @@ pub fn Client(comptime handlers: []const Handler) type {
             const config_resp = try self.call(io, functions.help.GetConfig{});
             defer config_resp.deinit();
             const config = config_resp.value;
-            var list: std.ArrayList(Connector.DC) = .empty;
+            var list: std.ArrayList(Endpoint) = .empty;
             defer list.deinit(self.allocator);
             for (config.dc_options) |opt| {
-                if (opt.ipv6.value != null) continue;
-                const addr = std.Io.net.IpAddress.parseIp4(opt.ip_address, @intCast(opt.port)) catch continue;
-                if (opt.cdn.value != null) {
-                    self.cdn_dcs.put(self.allocator, opt.id, addr) catch |e| std.log.debug("cdn_dcs.put: {}", .{e});
-                    continue;
-                }
-                if (opt.media_only.value != null) continue;
-                const id = std.math.cast(u8, opt.id) orelse continue;
-                try list.append(self.allocator, .{ .id = id, .addr = addr, .test_server = self.opts.dc.test_server });
+                if (opt.secret.value != null or (opt.tcpo_only.value != null and !self.opts.obfuscated)) continue;
+                const port = std.math.cast(u16, opt.port) orelse continue;
+                if (port == 0) continue;
+                const addr = Io.net.IpAddress.parse(opt.ip_address, port) catch continue;
+                if (addr == .ip6 and self.opts.route.mode == .ipv4) continue;
+                try list.append(self.allocator, .{ .id = opt.id, .addr = addr, .cdn = opt.cdn.value != null, .media = opt.media_only.value != null });
             }
+            const updated = try list.toOwnedSlice(self.allocator);
+            self.dc_mu.lockUncancelable(io);
+            defer self.dc_mu.unlock(io);
             if (self.dc_list) |old| self.allocator.free(old);
-            self.dc_list = try list.toOwnedSlice(self.allocator);
-            std.log.info("DC list updated: {} entries", .{self.dc_list.?.len});
+            self.dc_list = updated;
+        }
+
+        fn targetsFor(self: *Self, io: Io, id: i32, cdn: bool, media: bool) Route.Targets {
+            var targets: Route.Targets = .{};
+            self.dc_mu.lockUncancelable(io);
+            defer self.dc_mu.unlock(io);
+            for (self.dc_list orelse &.{}) |ep| {
+                if (ep.id != id or ep.cdn != cdn) continue;
+                if (ep.media and !cdn and (!media or self.opts.route.mode == .ipv4)) continue;
+                targets.add(ep.addr);
+            }
+            return targets;
+        }
+
+        fn candidates(self: *Self, io: Io, dc: Connector.DC, media: bool) Route.Targets {
+            var targets: Route.Targets = .{};
+            targets.add(dc.addr);
+            if (self.opts.route.mode == .ipv4) return targets;
+            const known = self.targetsFor(io, dc.id, false, media);
+            for (known.items[0..known.len]) |addr| targets.add(addr);
+            if (!dc.test_server) {
+                if (Connector.findDc(dc.id, false)) |fallback| {
+                    // Avoid leaking custom DC traffic to production endpoints.
+                    if (fallback.addr.eql(&dc.addr) or known.len != 0) {
+                        targets.add(fallback.addr);
+                        targets.bootstrap(dc.id);
+                    }
+                }
+            }
+            return targets;
         }
 
         fn initUpdateState(self: *Self, io: Io) !void {
@@ -873,7 +912,7 @@ pub fn Client(comptime handlers: []const Handler) type {
         }
 
         fn importQrTokenViaDc(self: *Self, io: Io, dc_id: u8, token: []const u8) !void {
-            const dc = self.findDc(dc_id) orelse return error.DcNotFound;
+            const dc = self.findDc(io, dc_id) orelse return error.DcNotFound;
 
             const mem = try self.allocator.create(Storage.Memory);
             mem.* = .{};
@@ -884,6 +923,8 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             const conn = try Connector.connect(io, self.allocator, .{
                 .dc = dc,
+                .route = self.opts.route,
+                .targets = self.candidates(io, dc, false),
                 .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
                 .storage = mem.storage(),
                 .api_id = self.opts.api_id,
@@ -929,12 +970,9 @@ pub fn Client(comptime handlers: []const Handler) type {
             if (isRpcError(import_raw)) return error.AuthTransferFailed;
         }
 
-        fn findDc(self: *const Self, dc_id: u8) ?Connector.DC {
-            if (self.dc_list) |list| {
-                for (list) |dc| {
-                    if (dc.id == dc_id) return dc;
-                }
-            }
+        fn findDc(self: *Self, io: Io, dc_id: u8) ?Connector.DC {
+            const known = self.targetsFor(io, dc_id, false, false);
+            if (known.len > 0) return .{ .id = dc_id, .addr = known.items[0], .test_server = self.opts.dc.test_server };
             return Connector.findDc(dc_id, self.opts.dc.test_server);
         }
 
@@ -956,7 +994,7 @@ pub fn Client(comptime handlers: []const Handler) type {
             const e = RpcError.parse(raw);
             e.log();
             if (e.migrateDc()) |dc_id| {
-                self.opts.dc = self.findDc(dc_id) orelse return error.RpcError;
+                self.opts.dc = self.findDc(io, dc_id) orelse return error.RpcError;
                 return error.DcMigrate;
             }
             if (e.autoRetryDelayMs()) |ms| {
