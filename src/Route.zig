@@ -4,7 +4,7 @@ const Address = Io.net.IpAddress;
 const Stream = Io.net.Stream;
 const Route = @This();
 
-pub const Mode = enum { ipv4, auto, ipv6 };
+pub const Mode = enum { ipv4, auto, ipv6, ipv6_only };
 mode: Mode = .ipv4,
 proxy: ?Address = null,
 
@@ -59,7 +59,7 @@ fn negotiate(r: *Io.Reader, w: *Io.Writer, target: Address) !void {
 
 const Connected = struct { stream: Stream, ipv6: bool };
 fn dial(self: Route, io: Io, target: Address, delay: bool) !Connected {
-    if (delay) try Io.sleep(io, .fromMilliseconds(350), .awake);
+    if (delay) try Io.sleep(io, .fromMilliseconds(1500), .awake);
     const stream = try (self.proxy orelse target).connect(io, .{ .mode = .stream });
     errdefer stream.close(io);
     if (self.proxy != null) {
@@ -93,10 +93,13 @@ pub fn connect(self: Route, io: Io, targets: Targets) !Stream {
     }
     var count: usize = 0;
     for (targets.items[0..targets.len]) |addr| {
+        if (self.mode == .ipv6_only and addr != .ip6) continue;
         try race.concurrent(.socket, dial, .{ self, io, addr, prefer and addr == .ip4 });
         count += 1;
         if (self.mode == .ipv4) break;
     }
+    if (count == 0) return error.NoIPv6Endpoint;
+    const eligible = count;
     var last: anyerror = error.DcNotFound;
     while (count != 0) : (count -= 1) switch (try race.await()) {
         .deadline => return error.Timeout,
@@ -106,7 +109,7 @@ pub fn connect(self: Route, io: Io, targets: Targets) !Stream {
                 continue;
             };
             const elapsed = Io.Timestamp.now(io, .awake).toMilliseconds() - start.toMilliseconds();
-            std.log.info("Telegram route selected from {} endpoints in {}ms (IPv6={}, proxy={})", .{ targets.len, elapsed, stream.ipv6, self.proxy != null });
+            std.log.info("Telegram route selected from {} endpoints in {}ms (IPv6={}, proxy={})", .{ eligible, elapsed, stream.ipv6, self.proxy != null });
             return stream.stream;
         },
     };
@@ -149,4 +152,11 @@ test "auto skips unreachable candidates and never falls back outside SOCKS" {
     const proxy: Route = .{ .mode = .auto, .proxy = closed.socket.address };
     closed.deinit(io);
     try std.testing.expectError(error.ConnectionRefused, proxy.connect(io, targets));
+}
+
+test "IPv6 only refuses IPv4 even when IPv4 is available" {
+    var targets: Targets = .{};
+    targets.add(.{ .ip4 = .loopback(443) });
+    const route: Route = .{ .mode = .ipv6_only };
+    try std.testing.expectError(error.NoIPv6Endpoint, route.connect(std.testing.io, targets));
 }
