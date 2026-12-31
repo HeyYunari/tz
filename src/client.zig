@@ -170,6 +170,16 @@ pub fn Client(comptime handlers: []const Handler) type {
                             std.log.warn("failed to clear session: {}", .{e});
                         self.user_authorized = false;
                     }
+                    // A shared Telegram flood deadline also applies to startup.
+                    // Do not repeatedly open sockets while RPCs are blocked.
+                    if (err == error.FloodWait) {
+                        const remaining = self.floodRemainingMs(io);
+                        if (remaining > 0) {
+                            std.log.warn("Telegram cooldown: waiting {}ms before reconnect", .{remaining});
+                            try Io.sleep(io, .fromMilliseconds(@intCast(remaining)), .awake);
+                            continue;
+                        }
+                    }
                     // Jitter: ±20% of current backoff to avoid thundering herd.
                     var jitter_byte: [1]u8 = undefined;
                     io.random(&jitter_byte);
