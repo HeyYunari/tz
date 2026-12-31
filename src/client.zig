@@ -57,6 +57,9 @@ pub const ClientOptions = struct {
     obfuscated: bool = false,
     dc: Connector.DC = Connector.default_dcs[1],
     bot_token: ?[]const u8 = null,
+    /// Only enable with private storage scoped to the configured credentials.
+    /// Verify the stored bot with users.getUsers before dispatching ready.
+    resume_bot_session: bool = false,
     /// Called once after the first successful connection, before the update loop.
     /// Receives an opaque pointer to the Client; cast with @ptrCast(@alignCast(ptr)).
     /// Use this for interactive user auth (sendCode / signIn). Ignored when bot_token is set.
@@ -169,6 +172,7 @@ pub fn Client(comptime handlers: []const Handler) type {
                         self.opts.storage.save(io, self.allocator, blank) catch |e|
                             std.log.warn("failed to clear session: {}", .{e});
                         self.user_authorized = false;
+                        self.bot_id = null;
                     }
                     // A shared Telegram flood deadline also applies to startup.
                     // Do not repeatedly open sockets while RPCs are blocked.
@@ -530,7 +534,14 @@ pub fn Client(comptime handlers: []const Handler) type {
             try c.run(io, update_handler);
 
             if (self.opts.bot_token) |token| {
-                if (self.bot_id == null) {
+                if (!c.is_home) self.bot_id = null;
+                if (self.opts.resume_bot_session and c.is_home) {
+                    var ids = [_]unions.InputUser{.{ .InputUserSelf = .{} }};
+                    const me = try self.call(io, functions.users.GetUsers{ .id = &ids });
+                    defer me.deinit();
+                    self.bot_id = try verifiedBotId(token, me.value);
+                    std.log.info("verified saved bot session", .{});
+                } else if (self.bot_id == null) {
                     std.log.info("authenticating bot", .{});
                     self.authBot(io, token) catch |err| switch (err) {
                         error.DcMigrate => {
@@ -1320,4 +1331,27 @@ test "canceling a file RPC keeps its DC available and eviction wakes remaining c
     c.removeSubConn(io, 1, conn);
     try t.expectError(error.Closed, second.await(io));
     try t.expect(c.sub_conns.get(1) == null);
+}
+
+fn verifiedBotId(token: []const u8, users: []const unions.User) !i64 {
+    const split = std.mem.findScalar(u8, token, ':') orelse return error.InvalidBotToken;
+    const expected = std.fmt.parseInt(i64, token[0..split], 10) catch return error.InvalidBotToken;
+    if (expected <= 0 or split + 1 >= token.len) return error.InvalidBotToken;
+    if (users.len != 1 or users[0] != .User) return error.SessionInvalid;
+    const user = users[0].User;
+    if (user.id != expected or user.bot.value == null or user.deleted.value != null) return error.SessionInvalid;
+    return user.id;
+}
+
+test "saved bot requires the configured identity and a live bot account" {
+    const t = std.testing;
+    var users = [_]unions.User{.{ .User = .{ .id = 42, .bot = .some({}) } }};
+    try t.expectEqual(42, try verifiedBotId("42:test", &users));
+    try t.expectError(error.SessionInvalid, verifiedBotId("43:test", &users));
+    try t.expectError(error.InvalidBotToken, verifiedBotId("42:", &users));
+    try t.expectError(error.SessionInvalid, verifiedBotId("42:test", &.{}));
+    users[0].User.deleted = .some({});
+    try t.expectError(error.SessionInvalid, verifiedBotId("42:test", &users));
+    users[0].User = .{ .id = 42 };
+    try t.expectError(error.SessionInvalid, verifiedBotId("42:test", &users));
 }

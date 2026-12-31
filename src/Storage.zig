@@ -89,8 +89,13 @@ fn readAll(io: Io, gpa: std.mem.Allocator, path: []const u8) !Parsed {
 }
 
 fn writeAll(io: Io, path: []const u8, parsed: Parsed) !void {
-    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
+    // Never truncate an active session if a write fails or the app is killed.
+    var replacement = try Io.Dir.cwd().createFileAtomic(io, path, .{
+        .replace = true,
+        .permissions = if (@hasDecl(Io.File.Permissions, "fromMode")) .fromMode(0o600) else .default_file,
+    });
+    defer replacement.deinit(io);
+    const file = replacement.file;
     var buf: [16]u8 = undefined;
     var hdr: std.Io.Writer = .fixed(&buf);
     try hdr.writeInt(u32, magic, .little);
@@ -115,6 +120,7 @@ fn writeAll(io: Io, path: []const u8, parsed: Parsed) !void {
     try file.writePositionalAll(io, &lenbuf, off);
     off += lenbuf.len;
     if (parsed.update_state) |b| try file.writePositionalAll(io, b, off);
+    try replacement.replace(io);
 }
 
 /// In-memory storage. sessions and update state are lost on process exit. useful for tests and CDN sub-connections.
