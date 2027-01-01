@@ -82,10 +82,21 @@ pub const ClientOptions = struct {
     /// same as update handlers. Not re-run across reconnects/DC migrations.
     on_ready: ?*const fn (Context) anyerror!void = null,
     /// Number of parallel part requests for file download/upload. Each worker
-    /// issues `upload.GetFile`/`SaveFilePart` concurrently, multiplexed over the
-    /// same connection (responses matched by msg_id). 1 disables parallelism.
+    /// issues file requests concurrently. 1 disables parallelism.
     file_workers: usize = 4,
+    /// Optional, independent key store for a second download-only connection.
+    /// Must not alias storage or share its backing file.
+    download_storage: ?Storage = null,
 };
+
+const FileSlot = struct {
+    dc: u8,
+    second: bool = false,
+};
+
+fn isDownload(bytes: []const u8) bool {
+    return bytes.len >= 4 and std.mem.readInt(u32, bytes[0..4], .little) == functions.upload.GetFile.cid;
+}
 
 const CdnConn = struct {
     conn: *Connector,
@@ -110,9 +121,13 @@ pub fn Client(comptime handlers: []const Handler) type {
         ready_called: bool = false,
         dc_list: ?[]Endpoint = null,
         dc_mu: Io.Mutex = .init,
-        sub_conns: std.AutoHashMapUnmanaged(u8, *Connector) = .empty,
+        sub_conns: std.AutoHashMapUnmanaged(FileSlot, *Connector) = .empty,
         // Serialize cold connection and authorization per DC, never file reads.
-        sub_connect: [Storage.max_dc_id + 1]Io.Mutex = @splat(.init),
+        sub_connect: [Storage.max_dc_id + 1][2]Io.Mutex = @splat(@splat(.init)),
+        sub_generation: usize = 0,
+        warmers: ?*Io.Group = null,
+        opening: [Storage.max_dc_id + 1]bool = @splat(false),
+        second_retry_ms: [Storage.max_dc_id + 1]i64 = @splat(0),
         sub_conns_mu: std.Io.Mutex = std.Io.Mutex.init,
         cdn_conns: std.AutoHashMapUnmanaged(i32, CdnConn) = .empty,
         cdn_conns_mu: std.Io.Mutex = .init,
@@ -401,15 +416,18 @@ pub fn Client(comptime handlers: []const Handler) type {
             return c.call(io2, bytes);
         }
 
-        fn getOrCreateSubConn(self: *Self, io2: Io, dc_id: u8) !*Connector {
-            const gate = &self.sub_connect[if (dc_id <= Storage.max_dc_id) dc_id else 0];
+        fn getOrCreateSubConn(self: *Self, io2: Io, slot: FileSlot) !*Connector {
+            const dc_id = slot.dc;
+            const gate = &self.sub_connect[if (dc_id <= Storage.max_dc_id) dc_id else 0][@intFromBool(slot.second)];
+            var generation: usize = undefined;
             try gate.lock(io2);
             defer gate.unlock(io2);
             // Fast path: already exists.
             {
                 try self.sub_conns_mu.lock(io2);
                 defer self.sub_conns_mu.unlock(io2);
-                if (self.sub_conns.get(dc_id)) |conn| return conn.retain();
+                generation = self.sub_generation;
+                if (self.sub_conns.get(slot)) |conn| return conn.retain();
             }
 
             // Slow path: create outside the lock so blocking ops don't stall other coroutines.
@@ -419,7 +437,7 @@ pub fn Client(comptime handlers: []const Handler) type {
                 .route = self.opts.route,
                 .targets = self.candidates(io2, dc, true),
                 .transport = if (self.opts.obfuscated) .obfuscated else .abridged,
-                .storage = self.opts.storage,
+                .storage = if (slot.second) self.opts.download_storage.? else self.opts.storage,
                 .api_id = self.opts.api_id,
                 .api_hash = self.opts.api_hash,
             });
@@ -434,24 +452,80 @@ pub fn Client(comptime handlers: []const Handler) type {
 
             try self.sub_conns_mu.lock(io2);
             defer self.sub_conns_mu.unlock(io2);
-            try self.sub_conns.put(self.allocator, dc_id, conn);
+            if (self.sub_generation != generation or self.closed.load(.acquire)) return error.Closed;
+            try self.sub_conns.put(self.allocator, slot, conn);
             return conn.retain();
         }
 
-        fn removeSubConn(self: *Self, io: Io, dc_id: u8, failed: *Connector) void {
+        fn removeSubConn(self: *Self, io: Io, slot: FileSlot, failed: *Connector) void {
             self.sub_conns_mu.lockUncancelable(io);
             // An older call can fail after a replacement has been installed.
-            const removed = self.sub_conns.get(dc_id) == failed and self.sub_conns.remove(dc_id);
+            const removed = self.sub_conns.get(slot) == failed and self.sub_conns.remove(slot);
             self.sub_conns_mu.unlock(io);
             if (removed) failed.deinit();
         }
 
-        fn callRawOnDc(self: *Self, io2: Io, dc_id: u8, bytes: []const u8) ![]u8 {
-            const conn = try self.getOrCreateSubConn(io2, dc_id);
+        // Each active RPC holds a reference in addition to the map's reference.
+        // Only add a connection for overlapping reads, never for a lone seek.
+        fn chooseFileSlot(self: *Self, io: Io, dc: u8) FileSlot {
+            const first: FileSlot = .{ .dc = dc };
+            const second: FileSlot = .{ .dc = dc, .second = true };
+            if (dc == 0 or dc > Storage.max_dc_id or self.opts.download_storage == null) return first;
+            self.sub_conns_mu.lockUncancelable(io);
+            defer self.sub_conns_mu.unlock(io);
+            const base = self.sub_conns.get(first) orelse return first;
+            const load = base.refs.load(.monotonic);
+            if (load <= 1 or self.second_retry_ms[dc] > Io.Timestamp.now(io, .awake).toMilliseconds()) return first;
+            if (self.sub_conns.get(second)) |other|
+                return if (load > other.refs.load(.monotonic)) second else first;
+            // Start once per DC. The initiating request uses the live socket.
+            const group = self.warmers orelse return first;
+            if (!self.opening[dc] and !self.closed.load(.acquire)) {
+                self.opening[dc] = true;
+                group.concurrent(io, warmDownload, .{ self, io, second }) catch {
+                    self.opening[dc] = false;
+                };
+            }
+            return first;
+        }
+
+        fn warmDownload(self: *Self, io: Io, slot: FileSlot) Io.Cancelable!void {
+            defer {
+                self.sub_conns_mu.lockUncancelable(io);
+                self.opening[slot.dc] = false;
+                self.sub_conns_mu.unlock(io);
+            }
+            const conn = self.getOrCreateSubConn(io, slot) catch |err| {
+                if (err == error.Canceled) return error.Canceled;
+                self.backoffDownload(io, slot.dc);
+                return;
+            };
+            conn.release();
+        }
+
+        fn backoffDownload(self: *Self, io: Io, dc: u8) void {
+            self.sub_conns_mu.lockUncancelable(io);
+            defer self.sub_conns_mu.unlock(io);
+            self.second_retry_ms[dc] = Io.Timestamp.now(io, .awake).toMilliseconds() + 30000;
+        }
+
+        fn callRawOnDc(self: *Self, io: Io, dc_id: u8, bytes: []const u8) ![]u8 {
+            const first: FileSlot = .{ .dc = dc_id };
+            if (!isDownload(bytes)) return self.callFileSlot(io, first, bytes);
+            const slot = self.chooseFileSlot(io, dc_id);
+            return self.callFileSlot(io, slot, bytes) catch |err| {
+                if (err == error.Canceled or err == error.FloodWait or self.closed.load(.acquire)) return err;
+                if (slot.second) self.backoffDownload(io, dc_id) else if (err != error.Closed) return err;
+                // Retry this exact idempotent read once, never an upload or a login.
+                return self.callFileSlot(io, first, bytes);
+            };
+        }
+
+        fn callFileSlot(self: *Self, io: Io, slot: FileSlot, bytes: []const u8) ![]u8 {
+            const conn = try self.getOrCreateSubConn(io, slot);
             defer conn.release();
-            return self.callViaConnector(io2, conn, bytes) catch |err| {
-                // A canceled download must not disconnect other streams.
-                if (err == error.Closed) self.removeSubConn(io2, dc_id, conn);
+            return self.callViaConnector(io, conn, bytes) catch |err| {
+                if (err == error.Closed) self.removeSubConn(io, slot, conn);
                 return err;
             };
         }
@@ -502,7 +576,15 @@ pub fn Client(comptime handlers: []const Handler) type {
                 .api_hash = self.opts.api_hash,
             });
             std.log.info("connected, auth key ready", .{});
+            var warmers: Io.Group = .init;
+            self.sub_conns_mu.lockUncancelable(io);
+            self.warmers = &warmers;
+            self.sub_conns_mu.unlock(io);
             defer {
+                self.sub_conns_mu.lockUncancelable(io);
+                self.warmers = null;
+                self.sub_conns_mu.unlock(io);
+                warmers.cancel(io);
                 self.primary_mu.lockUncancelable(io);
                 self.primary = null;
                 self.primary_mu.unlock(io);
@@ -512,6 +594,7 @@ pub fn Client(comptime handlers: []const Handler) type {
                 c.deinit();
 
                 self.sub_conns_mu.lockUncancelable(io);
+                self.sub_generation +%= 1;
                 var old = self.sub_conns;
                 self.sub_conns = .empty;
                 self.sub_conns_mu.unlock(io);
@@ -1304,7 +1387,7 @@ test "canceling a file RPC keeps its DC available and eviction wakes remaining c
         .api_id = 1,
         .api_hash = "test",
     });
-    c.sub_conns.put(t.allocator, 1, conn) catch |err| {
+    c.sub_conns.put(t.allocator, .{ .dc = 1 }, conn) catch |err| {
         conn.deinit();
         return err;
     };
@@ -1313,24 +1396,48 @@ test "canceling a file RPC keeps its DC available and eviction wakes remaining c
     c.opts.max_flood_sleep_ms = 0;
     c.flood_until_ms = Io.Timestamp.now(io, .awake).toMilliseconds() + 60_000;
     try t.expectError(error.FloodWait, c.callRawOnDc(io, 1, "test"));
-    try t.expect(c.sub_conns.get(1) == conn);
+    try t.expect(c.sub_conns.get(.{ .dc = 1 }) == conn);
     c.flood_until_ms = 0;
 
     // A known file DC must work even without a home connection.
     const ctx = c.makeContext(io, .{});
     try t.expect(ctx.callFileOnDcFn != null);
+    var secondary = Storage.Memory{};
+    defer secondary.deinit(t.allocator);
+    c.opts.download_storage = secondary.storage();
+    try t.expect(!c.chooseFileSlot(io, 1).second);
+    try t.expect(!isDownload("test"));
+    var request: [4]u8 = undefined;
+    std.mem.writeInt(u32, &request, functions.upload.GetFile.cid, .little);
+    try t.expect(isDownload(&request));
     var first = try io.concurrent(C.callFileOnDcImpl, .{ ctx.client, io, 1, "test" });
     defer _ = first.cancel(io) catch {};
     t.allocator.free(try conn.mtp.write_queue.getOne(io));
+    // A pending handshake never holds up the first connection.
+    c.opening[1] = true;
+    try t.expect(!c.chooseFileSlot(io, 1).second);
+    c.opening[1] = false;
+    const other = try Connector.connect(io, t.allocator, .{
+        .dc = .{ .id = 1, .addr = listener.socket.address, .test_server = true },
+        .storage = memory.storage(),
+        .api_id = 1,
+        .api_hash = "test",
+    });
+    try c.sub_conns.put(t.allocator, .{ .dc = 1, .second = true }, other);
+    try t.expect(c.chooseFileSlot(io, 1).second);
+    c.backoffDownload(io, 1);
+    try t.expect(!c.chooseFileSlot(io, 1).second);
+    c.second_retry_ms[1] = 0;
     try t.expectError(error.Canceled, first.cancel(io));
-    try t.expect(c.sub_conns.get(1) == conn);
+    try t.expect(!c.chooseFileSlot(io, 1).second);
+    try t.expect(c.sub_conns.get(.{ .dc = 1 }) == conn);
 
     var second = try io.concurrent(C.callRawOnDc, .{ c, io, 1, "test" });
     defer _ = second.cancel(io) catch {};
     t.allocator.free(try conn.mtp.write_queue.getOne(io));
-    c.removeSubConn(io, 1, conn);
+    c.removeSubConn(io, .{ .dc = 1 }, conn);
     try t.expectError(error.Closed, second.await(io));
-    try t.expect(c.sub_conns.get(1) == null);
+    try t.expect(c.sub_conns.get(.{ .dc = 1 }) == null);
 }
 
 fn verifiedBotId(token: []const u8, users: []const unions.User) !i64 {
