@@ -7,6 +7,7 @@ pub const Mode = enum { abridged, intermediate, padded, obfuscated };
 
 stream: Io.net.Stream,
 mode: Mode,
+ws: ?*@import("WebSocket.zig") = null,
 init_sent: bool = false,
 obf: ?@import("Obfuscated.zig") = null,
 // Persistent read buffer + reader. The buffered reader may pull several frames
@@ -31,6 +32,7 @@ pub fn sendInit(self: *Transport, io: Io) !void {
         .obfuscated => {
             var header: [64]u8 = undefined;
             self.obf = @import("Obfuscated.zig").init(io, &header);
+            if (self.ws) |ws| return ws.send(io, 2, &header);
             try w.writeAll(&header);
         },
         .abridged => try w.writeByte(0xef),
@@ -66,6 +68,24 @@ pub fn writeFrame(self: *Transport, io: Io, data: []const u8) !void {
     }
     if (self.obf) |*obf| {
         obf.tx.apply(w.buffered());
+        if (self.ws) |ws| {
+            // WS boundaries have no MTProto significance. Keep the length and
+            // initial payload in one frame for small RPCs.
+            var packet: [16384]u8 = undefined;
+            var prefix = w.buffered().len;
+            @memcpy(packet[0..prefix], w.buffered());
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const n = @min(data.len - pos, packet.len - prefix);
+                const part = packet[prefix..][0..n];
+                @memcpy(part, data[pos..][0..n]);
+                obf.tx.apply(part);
+                try ws.send(io, 2, packet[0 .. prefix + n]);
+                prefix = 0;
+                pos += n;
+            }
+            return;
+        }
         var scratch: [4096]u8 = undefined;
         var remaining = data;
         while (remaining.len != 0) {
@@ -79,16 +99,21 @@ pub fn writeFrame(self: *Transport, io: Io, data: []const u8) !void {
     try w.flush();
 }
 
-pub fn readFrame(self: *Transport, io: Io, allocator: Allocator) ![]u8 {
+fn read(self: *Transport, io: Io, out: []u8) !void {
+    if (self.ws) |ws| return ws.read(io, out);
     if (self.reader == null) self.reader = self.stream.reader(io, &self.read_buf);
-    const r = &self.reader.?.interface;
+    try self.reader.?.interface.readSliceAll(out);
+}
+
+pub fn readFrame(self: *Transport, io: Io, allocator: Allocator) ![]u8 {
     const frame_len: usize = switch (self.mode) {
         .abridged, .obfuscated => blk: {
-            var first = try r.takeByte();
+            var first: u8 = undefined;
+            try self.read(io, std.mem.asBytes(&first));
             if (self.obf) |*obf| obf.rx.apply(std.mem.asBytes(&first));
             if (first == 0x7f) {
                 var lb: [3]u8 = undefined;
-                try r.readSliceAll(&lb);
+                try self.read(io, &lb);
                 if (self.obf) |*obf| obf.rx.apply(&lb);
                 break :blk (@as(usize, lb[0]) | (@as(usize, lb[1]) << 8) | (@as(usize, lb[2]) << 16)) * 4;
             }
@@ -96,13 +121,14 @@ pub fn readFrame(self: *Transport, io: Io, allocator: Allocator) ![]u8 {
         },
         .intermediate, .padded => blk: {
             var lb: [4]u8 = undefined;
-            try r.readSliceAll(&lb);
+            try self.read(io, &lb);
             break :blk std.mem.readInt(u32, &lb, .little);
         },
     };
+    if (frame_len == 0 or frame_len > 16 * 1024 * 1024) return error.InvalidFrameLength;
     const payload = try allocator.alloc(u8, frame_len);
     errdefer allocator.free(payload);
-    try r.readSliceAll(payload);
+    try self.read(io, payload);
     if (self.obf) |*obf| obf.rx.apply(payload);
     return payload;
 }

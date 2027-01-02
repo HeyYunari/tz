@@ -46,6 +46,7 @@ pub fn MtProto(comptime Handler: type) type {
         salts: std.ArrayListUnmanaged(types.FutureSalt) = .empty,
         salt_valid_until: i64 = 0,
         server_time_offset: i64 = 0,
+        closing: std.atomic.Value(bool) = .init(false),
         pong_event: std.Io.Event = .unset,
         select_buf: [3]LoopResult,
         select: ?std.Io.Select(LoopResult) = null,
@@ -102,6 +103,7 @@ pub fn MtProto(comptime Handler: type) type {
 
         /// Threadsafe. Signals the connection to close.
         pub fn close(self: *Self, io: Io) void {
+            self.closing.store(true, .release);
             self.write_queue.close(io);
             self.pong_event.set(io);
         }
@@ -168,7 +170,7 @@ pub fn MtProto(comptime Handler: type) type {
             }
             while (true) {
                 const frame = self.transport.readFrame(io, self.allocator) catch |err| {
-                    std.log.debug("readLoop: readFrame failed: {}", .{err});
+                    if (!self.closing.load(.acquire)) std.log.debug("readLoop: readFrame failed: {}", .{err});
                     break;
                 };
                 defer self.allocator.free(frame);
@@ -373,6 +375,11 @@ pub fn MtProto(comptime Handler: type) type {
         }
 
         fn writeLoop(self: *Self, io: Io) !void {
+            // File connections have no join waiter to wake pending RPCs.
+            defer {
+                self.close(io);
+                self.drainPending(io);
+            }
             while (true) {
                 const data = self.write_queue.getOne(io) catch break;
                 defer self.allocator.free(data);
@@ -382,6 +389,11 @@ pub fn MtProto(comptime Handler: type) type {
 
         fn pingLoop(self: *Self, io: Io) anyerror!void {
             const funcs = @import("functions");
+            // File connections have no join waiter to wake pending RPCs.
+            defer {
+                self.close(io);
+                self.drainPending(io);
+            }
             while (true) {
                 std.Io.sleep(io, std.Io.Duration.fromSeconds(60), .awake) catch break;
                 self.checkSaltRefresh(io);
@@ -404,7 +416,7 @@ pub fn MtProto(comptime Handler: type) type {
                     .raw = std.Io.Duration.fromSeconds(15),
                     .clock = .awake,
                 } }) catch {
-                    std.log.warn("ping timeout", .{});
+                    if (!self.closing.load(.acquire)) std.log.warn("ping timeout", .{});
                     break;
                 };
             }

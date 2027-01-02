@@ -85,7 +85,8 @@ mtp: *MtpImpl,
 mtp_handler: MtpHandler,
 update_group: std.Io.Group = .init,
 update_handler: UpdateHandler,
-initialized: bool = false,
+initialized: std.atomic.Value(bool) = .init(false),
+init_lock: Io.Mutex = .init,
 is_home: bool = false,
 api_id: i32,
 api_hash: []const u8,
@@ -97,12 +98,15 @@ dc_id: u8,
 pub fn connect(io: Io, allocator: Allocator, opts: Options) !*Connector {
     var targets = opts.targets;
     targets.add(opts.dc.addr);
-    const stream = try opts.route.connect(io, targets);
+    const selected = try opts.route.open(io, targets, allocator, opts.dc.id, opts.dc.test_server);
+    const stream = selected.stream;
+    errdefer if (selected.ws) |ws| allocator.destroy(ws);
     errdefer stream.close(io);
-    var conn = Transport.init(stream, opts.transport);
+    var conn = Transport.init(stream, if (selected.ws != null) .obfuscated else opts.transport);
+    conn.ws = selected.ws;
 
     // Initialize both directions before spawning the read and write loops.
-    if (opts.transport == .obfuscated) try conn.sendInit(io);
+    if (conn.mode == .obfuscated) try conn.sendInit(io);
     var loaded_is_home = false;
     const auth_key_result = blk: {
         if (try opts.storage.load(io, allocator, opts.dc.id)) |saved| {
@@ -168,6 +172,7 @@ pub fn retain(self: *Connector) *Connector {
 /// The last RPC may outlive eviction from the connection pool.
 pub fn release(self: *Connector) void {
     if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+    if (self.mtp.transport.ws) |ws| self.allocator.destroy(ws);
     self.mtp.deinit(self.io);
     self.allocator.destroy(self);
 }
@@ -217,11 +222,11 @@ pub fn call(self: *Connector, io: Io, request: []const u8) ![]u8 {
 
 /// Whether this connection has sent initConnection yet.
 pub fn isInitialized(self: *Connector) bool {
-    return self.initialized;
+    return self.initialized.load(.acquire);
 }
 
 pub fn setInitialized(self: *Connector) void {
-    self.initialized = true;
+    self.initialized.store(true, .release);
 }
 
 fn runUpdate(self: *Connector, io: Io, payload: []u8) !void {
